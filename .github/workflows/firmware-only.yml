@@ -62,7 +62,13 @@ jobs:
           repository: UniXNU/UniXNU
           ref: b6ae99c17194e6a18fd819d3148e69fe405e91fc
           path: unixnu
-          submodules: recursive
+
+      - name: Fetch UniXNU submodules (NativeMetal's pinned commit is gone upstream)
+        run: |
+          cd unixnu
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          mods=$(git config -f .gitmodules --get-regexp path | awk '{print $2}' | grep -vx drivers/NativeMetal)
+          git submodule update --init --recursive --depth 1 -- $mods
 
       - name: Checkout Project Aloha UEFI (SM8150)
         uses: actions/checkout@v4
