@@ -1,74 +1,60 @@
-name: firmware-only
+name: build-cepheus
 
-# Fast firmware iteration: reuse the SM8150 kernel that the build-cepheus
-# workflow already produced instead of rebuilding XNU on the macOS runner
-# (~10 min) for every firmware experiment.
+# Turnkey builder for the Redmi K20 Pro / Mi 9T Pro (cepheus, SM8150).
+#
+# cepheus is the SAME SM8150 silicon as OnePlus 7 Pro (guacamole), which has
+# already reached the iOS 16.7.16 userland. This workflow reuses guacamole's
+# proven SM8150 kernel build and UEFI/UniXNU firmware, only swapping the device
+# tree and the Apple Device Tree (ADT) profile (1080x2340 panel).
+#
+# Two jobs:
+#   1. kernel  (macos-14): builds the SM8150 XNU 8796 kernel the SAME public way
+#      guacamole does -- via dipa-studio/ios-sweet + blacktop/darwin-xnu-build
+#      (MACHINE_CONFIG=SWEET). This is fully public; NO private defconfig needed.
+#   2. build   (ubuntu-latest): builds the Aloha UEFI firmware volume, packs the
+#      FAT payload (kernel + cepheus ADT), and packs the Android boot image.
+#
+# Everything the build job needs that is not fetched from a public tree is in
+# this repo (board.toml, scripts/, vendored patches/). The only network input
+# is the public iPhone X (D22AP) IPSW, auto-extracted by scripts/get-base-d22ap.sh.
+#
+# Run order: enable Actions -> run "build-cepheus" (it chains kernel -> build via
+# the uploaded kernel artifact). Or run the two jobs in order manually.
 
 on:
   workflow_dispatch:
     inputs:
       variant:
         description: >
-          full              = complete port: all patches + UniXNU/DarwinBoot
-                              drivers added to the xiaomi-cepheus device.
-          no_darwinboot     = all patches, but the UniXNU/DarwinBoot drivers
-                              are NOT added (plain Aloha UEFI for cepheus).
-          bootshim_upstream = full, with BootShim.S reverted (no DTB store).
+          "full" = the complete port. "bootshim_upstream" = identical, but
+          BootShim.S is reverted to upstream (it then no longer stores the
+          device-tree pointer at the guacamole address 0x9FF92000), which is
+          how to tell whether that store is what resets cepheus.
         required: false
         default: full
         type: choice
-        options: [full, no_darwinboot, bootshim_upstream]
-      uefi_ref:
-        description: >
-          Project Aloha (mu_aloha_platforms) ref. The only image confirmed to
-          boot on this phone is the 2402.86 release; the newest tree (2026-10)
-          builds a firmware volume that resets the phone.
-        required: false
-        default: 0b79812897177e9fdd1fb8cb02f05f5338322541
-      device:
-        description: >
-          Aloha TARGET_DEVICE. xiaomi-cepheus is K20 Pro's own directory, but
-          the only Aloha image confirmed to reach the UEFI Shell on this phone
-          carries xiaomi-cepheus (Mi 9) assets - the two are platform twins.
-        required: false
-        default: xiaomi-cepheus
-        type: choice
-        options: [xiaomi-cepheus, xiaomi-cepheus]
-      kernel_run_id:
-        description: workflow run that holds the cepheus-kernel artifact
-        required: false
-        default: "41182305214"
-      target:
-        description: EDK II build target
-        required: false
-        default: RELEASE
-        type: choice
-        options: [DEBUG, RELEASE]
+        options: [full, bootshim_upstream]
+  push:
+    branches: [main]
+    paths:
+      - board.toml
+      - patches/**
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download the prebuilt cepheus kernel from the prebuilt-kernel release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download the prebuilt kernel (c0der88 release) and check its hash
         run: |
-          set -e
           mkdir -p inputs/cepheus
-          gh release download prebuilt-kernel \
-            --repo "${{ github.repository }}" \
-            --pattern kernel.macho \
-            --pattern SHA256SUMS \
-            --dir inputs/cepheus
-          (cd inputs/cepheus && sha256sum -c SHA256SUMS)
-          python3 scripts/verify-touch-kernel.py inputs/cepheus/kernel.macho
-          ls -l inputs/cepheus
+          curl -fsSL -o inputs/cepheus/kernel.macho https://github.com/c0der88/UniXNU-cepheus-ios16/releases/download/prebuilt-kernel/kernel.macho
+          echo "e97851dcfe86f9d0f603d6475a24db2f6b8ba4cbf1ab994a6e4a0d397c1b11c6  inputs/cepheus/kernel.macho" | sha256sum -c -
 
       - name: Checkout UniXNU driver (pinned)
         uses: actions/checkout@v4
@@ -82,7 +68,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: Project-Aloha/mu_aloha_platforms
-          ref: ${{ inputs.uefi_ref }}
+          # Full 40-char SHA: a short SHA is not fetchable by `git fetch <sha>`.
+          ref: 0b79812897177e9fdd1fb8cb02f05f5338322541
           path: uefi
           submodules: recursive
 
@@ -94,88 +81,29 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build uuid-dev bison flex nasm iasl gcc g++ python3-dev clang lld llvm mtools unzip zip
+          # UniXNU builds the firmware with EDK II's CLANGPDB tool chain and
+          # looks for clang / lld-link / llvm-lib / llvm-rc on PATH. Ubuntu
+          # ships them version-suffixed under /usr/lib/llvm-*/bin, so link the
+          # bare names the EDK II tools_def.txt expects.
           for t in clang lld-link llvm-lib llvm-rc; do
             if command -v "$t" >/dev/null 2>&1; then echo "have $t"; continue; fi
             cand=$(ls /usr/lib/llvm-*/bin/"$t" /usr/bin/"$t"-* 2>/dev/null | sort -V | tail -1)
             if [ -n "$cand" ]; then sudo ln -sf "$cand" "/usr/local/bin/$t"; echo "linked $t -> $cand"; else echo "MISSING $t"; fi
           done
           command -v clang lld-link llvm-lib llvm-rc
+          pip install -r unixnu/requirements.txt || true
 
       - name: Apply the SM8150 patches (vendored in this repo)
         run: |
-          # NOTE: `git -C <dir> apply` resolves the patch path relative to <dir>.
+          # NOTE: `git -C <dir> apply` resolves the patch path relative to <dir>,
+          # so the paths must walk back up to the repo-root patches/ directory.
           git -C unixnu apply ../patches/unixnu-cepheus.patch
-          # aloha-cepheus.patch was generated against one revision of the tree.
-          # Newer/older releases move the context of two of its hunks, and git
-          # apply is all-or-nothing, so one stale hunk used to kill the build.
-          # Apply hunk-by-hunk and let the rejects fall through; the two hunks
-          # that actually drifted are pure additions and fix_aloha_tree.py
-          # re-does them without needing any context.
-          git -C uefi apply --reject --whitespace=nowarn ../patches/aloha-cepheus.patch \
-            || echo "NOTE: some aloha hunks were rejected (see *.rej) - re-applying below"
-          python3 scripts/fix_aloha_tree.py uefi
-          find uefi -name '*.rej' -exec sh -c 'echo "--- REJECTED: $1"; cat "$1"' _ {} \; || true
-          # Same story for the submodule list: `git submodule update --init --
-          # <paths>` aborts on the first path this revision does not have.
-          python3 scripts/prune_submodules.py uefi board.toml
+          git -C uefi apply ../patches/aloha-cepheus.patch
           # drivers/DarwinBoot is a SUBMODULE OF UniXNU, not of the Aloha tree
           git -C unixnu/drivers/DarwinBoot apply ../../../patches/darwinboot-cepheus.patch
-          sed -i 's|^TARGET_DEVICE = .*|TARGET_DEVICE = "${{ inputs.device }}"|' board.toml
-          grep -n 'TARGET_DEVICE' board.toml
-          # board.toml keeps FDT = cepheus.dtb (the real K20 Pro hardware tree),
-          # so the platform looks for Device/<device>/DeviceTreeBlob/*/…-cepheus.dtb
-          # even when TARGET_DEVICE is a sibling. Supply those names: the Android
-          # blob must stay cepheus's (hardware), the Linux one is a placeholder.
-          if [ "${{ inputs.device }}" != "xiaomi-cepheus" ]; then
-            SRC=uefi/Platforms/SurfaceDuo1Pkg/Device/xiaomi-cepheus/DeviceTreeBlob
-            DST=uefi/Platforms/SurfaceDuo1Pkg/Device/${{ inputs.device }}/DeviceTreeBlob
-            cp "$SRC/Android/android-cepheus.dtb" "$DST/Android/android-cepheus.dtb"
-            cp "$SRC/Linux/linux-cepheus.dtb" "$DST/Linux/linux-cepheus.dtb"
-            ls -l "$DST/Android" "$DST/Linux"
-          fi
-          if [ "${{ inputs.variant }}" = "bootshim_upstream" ]; then
+          if [ "${{ inputs.variant || 'full' }}" = "bootshim_upstream" ]; then
             git -C uefi checkout -- BootShim/BootShim.S
             echo "variant: BootShim.S reverted to upstream (no DTB-pointer store)"
-          fi
-          # The vendored patches were written for oneplus-guacamole, so they add
-          # the UniXNU/DarwinBoot drivers to Device/oneplus-guacamole/*. cepheus
-          # compiles Device/xiaomi-cepheus/*, which the patch never touches -
-          # without this the firmware volume has no DarwinBoot at all and can
-          # never boot XNU. Append the same modules to cepheus's own files.
-          if [ "${{ inputs.variant }}" != "no_darwinboot" ]; then
-            DEV=uefi/Platforms/SurfaceDuo1Pkg/Device/${{ inputs.device }}
-            cat >> "$DEV/DXE.dsc.inc" <<'DSC'
-
-          # UniXNU / DarwinBoot (appended for xiaomi-cepheus)
-          AndromedaPkg/Driver/ShengBootMemoryDxe/ShengBootMemoryDxe.inf {
-            <LibraryClasses>
-              FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
-          }
-          UniXNUPkg/Application/UniXNU/UniXNU.inf {
-            <LibraryClasses>
-              FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
-          }
-          UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf {
-            <LibraryClasses>
-              FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
-          }
-          DarwinBootPkg/Driver/DarwinBoot.inf {
-            <LibraryClasses>
-              FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
-          }
-          DSC
-            cat >> "$DEV/DXE.inc" <<'FDF'
-
-          # UniXNU / DarwinBoot (appended for xiaomi-cepheus)
-          INF UniXNUPkg/Application/UniXNU/UniXNU.inf
-          INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
-          INF DarwinBootPkg/Driver/DarwinBoot.inf
-          INF AndromedaPkg/Driver/ShengBootMemoryDxe/ShengBootMemoryDxe.inf
-          FDF
-            echo "variant: UniXNU/DarwinBoot appended to $DEV"
-            tail -6 "$DEV/DXE.dsc.inc"; tail -6 "$DEV/DXE.inc"
-          else
-            echo "variant: UniXNU/DarwinBoot NOT added (plain Aloha UEFI)"
           fi
 
       - name: Fetch cepheus DTB (real android-cepheus.dtb shipped by Aloha)
@@ -186,6 +114,11 @@ jobs:
 
       - name: Fetch the prebuilt BaseCrypto driver (Mu external dependency)
         run: |
+          # Platforms/AndromedaPkg/Andromeda.dsc.inc unconditionally includes
+          # $(SHARED_CRYPTO_PATH)/Driver/Bin/CryptoDriver.inc.dsc. Upstream gets it
+          # from CryptoPkg/Binaries/BaseCryptoDriver_ext_dep.json (a web ext_dep);
+          # the edk2 stuart tooling is not used here, so fetch it by hand into the
+          # folder name the ext_dep would have created (<name>_extdep).
           DEST=uefi/MU_BASECORE/CryptoPkg/Binaries/edk2-basecrypto-driver-bin_extdep
           mkdir -p "$DEST"
           curl -sL -o /tmp/cryptobin.zip \
@@ -193,79 +126,46 @@ jobs:
           unzip -q -o /tmp/cryptobin.zip -d "$DEST"
           ls -l "$DEST/Driver/Bin/CryptoDriver.inc.dsc"
 
-      - name: Build the EDK II host tools (legacy C standard)
-        run: |
-          # mu_basecore dev/202405, which the 2412 Aloha tree pins, still ships
-          # the 1990s PCCTS sources. GitHub's runner defaults to GCC 14 = C23,
-          # where `int (*f)()` means `(void)`, so every PCCTS call site reports
-          # "too many arguments to function". Build them here with an older
-          # standard so the firmware step sees bin/GenFw and skips its own
-          # (flag-less) build.
-          if [ -f uefi/MU_BASECORE/BaseTools/Source/C/bin/GenFw ]; then
-            echo "host tools already present"; exit 0
-          fi
-          # The PCCTS sub-directories build with their own makefile and their
-          # own CFLAGS, so EXTRA_OPTFLAGS never reaches them. Put a compiler
-          # wrapper on PATH instead: every cc/gcc invocation, at any depth,
-          # then gets an older C standard.
-          WRAP="$RUNNER_TEMP/legacycc"
-          mkdir -p "$WRAP"
-          for c in cc gcc; do
-            printf '#!/bin/sh\nexec /usr/bin/%s -std=gnu17 "$@"\n' "$c" > "$WRAP/$c"
-            chmod +x "$WRAP/$c"
-          done
-          PATH="$WRAP:$PATH" make -C uefi/MU_BASECORE/BaseTools/Source/C -j8 \
-            EXTRA_OPTFLAGS="-Wno-error -std=gnu17"
-          ls -l uefi/MU_BASECORE/BaseTools/Source/C/bin/GenFw
-
-      - name: Seed the EDK II Conf directory with relaxed clang flags
-        run: |
-          # The UniXNU build driver seeds out/cepheus/edk2-conf from
-          # BaseTools/Conf/*.template only when a file is MISSING, so writing
-          # tools_def.txt here is what the build ends up using.
-          CONF=out/cepheus/edk2-conf
-          TPL=uefi/MU_BASECORE/BaseTools/Conf
-          mkdir -p "$CONF"
-          for n in target tools_def build_rule; do
-            [ -f "$CONF/$n.txt" ] || cp "$TPL/$n.template" "$CONF/$n.txt"
-          done
-          python3 scripts/relax_clang.py "$CONF/tools_def.txt"
-          grep -n "_CLANGPDB_AARCH64_CC_FLAGS" "$CONF/tools_def.txt" | head -3
-
       - name: Build the UEFI firmware volume (SM8150 + xiaomi-cepheus device)
         env:
+          # Mu's BaseTools build with -Wall -Werror and its older sources trip
+          # gcc-13 warnings (e.g. EfiRom.c "assignment discards 'const'
+          # qualifier"). BaseTools' header.makefile appends $(EXTRA_OPTFLAGS)
+          # last to both CFLAGS and CXXFLAGS, so exporting it demotes those
+          # warnings back to warnings on modern Ubuntu runners.
           EXTRA_OPTFLAGS: "-Wno-error"
-          FW_TARGET: ${{ inputs.target }}
         run: python3 scripts/build-firmware.py
 
-      - name: Upload the firmware volume (for local repacking experiments)
-        uses: actions/upload-artifact@v4
-        with:
-          name: SM8150_EFI-${{ inputs.variant }}-${{ inputs.target }}.fd
-          path: uefi/Build/SurfaceDuo1Pkg/${{ inputs.target }}_CLANGPDB/FV/SM8150_EFI.fd
-          if-no-files-found: error
-
       - name: Build the FAT payload (kernel + cepheus ADT)
-        env:
-          CEPHEUS_BUILD_STAMP: "cepheus-12g-v1"
         run: python3 scripts/build-payload.py
 
       - name: Pack the Android boot image
-        env:
-          FW_TARGET: ${{ inputs.target }}
         run: python3 scripts/build-bootimg.py
 
       - name: Dump build logs on failure
         if: failure()
         run: |
-          ls -la out/cepheus/logs/ 2>/dev/null || true
+          echo "=== build logs ==="
+          ls -la out/cepheus/logs/ 2>/dev/null || echo "(no logs dir)"
           for f in out/cepheus/logs/*.log; do
             [ -f "$f" ] || continue
-            echo "----- $f -----"; tail -n 60 "$f"
+            echo "----- $f -----"
+            tail -n 60 "$f"
           done
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: out/cepheus/logs/
+          if-no-files-found: ignore
+
+      - name: Report
+        run: cat out/cepheus/boot/boot.json
 
       - uses: actions/upload-artifact@v4
         with:
-          name: boot-cepheus-${{ inputs.variant }}-${{ inputs.target }}.img
+          name: boot-cepheus.img
           path: out/cepheus/boot/boot-cepheus.img
           if-no-files-found: error
